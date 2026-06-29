@@ -515,7 +515,7 @@ class NewsLayerReviewTest(unittest.TestCase):
             summary = json.loads(Path(result["paths"]["summary_json"]).read_text(encoding="utf-8"))
             report = Path(result["paths"]["report_markdown"]).read_text(encoding="utf-8")
 
-        self.assertEqual(result["schema_version"], 5)
+        self.assertEqual(result["schema_version"], 6)
         self.assertEqual(result["mstr_nav_monitor"], mstr_nav)
         self.assertEqual(raw["mstr_nav_monitor"], mstr_nav)
         self.assertEqual(summary["mstr_nav_monitor"], mstr_nav)
@@ -547,6 +547,87 @@ class NewsLayerReviewTest(unittest.TestCase):
         self.assertEqual(result["mstr_nav_monitor"]["source_status"], "error")
         self.assertEqual(summary["mstr_nav_monitor"]["source_status"], "error")
         self.assertIn("MSTR NAV error: mstr_nav: injected MSTR NAV monitor failed: strategy timeout", report)
+        self.assertIn("## Market Tape", report)
+
+    def test_news_layer_review_includes_liquidity_monitor(self) -> None:
+        from backend.services.news_layer_review import run_news_layer_review
+
+        collector = _FakeNewsLayerCollector()
+        liquidity = {
+            "status": "ok",
+            "overall_level": "alert",
+            "as_of": "2026-06-24",
+            "legs": {
+                "plumbing": {
+                    "sofr": 3.62, "iorb": 3.65, "effr": 3.63,
+                    "sofr_iorb_bps": -3.0, "sofr_iorb_bps_1m": -2.0,
+                    "sofr_iorb_bps_3m": 3.0, "sofr_effr_bps": -1.0,
+                    "as_of": "2026-06-26",
+                },
+                "conditions": {
+                    "nfci": -0.516, "nfci_1m": -0.508,
+                    "anfci": -0.477, "anfci_1m": -0.460, "as_of": "2026-06-19",
+                },
+                "quantity": {
+                    "walcl_tn": 6.736, "reserves_tn": 2.951, "rrp_bn": 6.4, "tga_bn": 918.7,
+                    "net_liq_tn": 5.811, "net_liq_1m_tn": 5.862, "net_liq_3m_tn": 5.767,
+                    "net_liq_chg_4w_bn": -56.8, "as_of": "2026-06-24",
+                },
+            },
+            "signals": [
+                {"level": "alert", "key": "rrp_buffer_low",
+                 "detail": "RRP $6bn - the absorber is spent; drains now hit bank reserves directly."},
+            ],
+            "errors": [],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = run_news_layer_review(
+                x_collector=collector,
+                output_dir=Path(tmpdir),
+                posts_per_account=1,
+                posts_per_query=1,
+                liquidity_monitor=lambda: liquidity,
+            )
+            raw = json.loads(Path(result["paths"]["raw_json"]).read_text(encoding="utf-8"))
+            summary = json.loads(Path(result["paths"]["summary_json"]).read_text(encoding="utf-8"))
+            report = Path(result["paths"]["report_markdown"]).read_text(encoding="utf-8")
+
+        self.assertEqual(result["schema_version"], 6)
+        self.assertEqual(result["liquidity_monitor"], liquidity)
+        self.assertEqual(raw["liquidity_monitor"], liquidity)
+        self.assertEqual(summary["liquidity_monitor"], liquidity)
+        self.assertIn("## Liquidity & Plumbing Monitor", report)
+        self.assertIn("SOFR-IORB -3.0bps", report)
+        self.assertIn("ANFCI -0.477", report)
+        self.assertIn("net liq $5.811T", report)
+        self.assertIn("Signal [alert] rrp_buffer_low", report)
+        self.assertIn("Liquidity: ok; level alert", report)
+
+    def test_news_layer_review_keeps_running_when_liquidity_monitor_fails(self) -> None:
+        from backend.services.news_layer_review import run_news_layer_review
+
+        collector = _FakeNewsLayerCollector()
+
+        def fail_liquidity() -> dict[str, object]:
+            raise RuntimeError("fred timeout")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = run_news_layer_review(
+                x_collector=collector,
+                output_dir=Path(tmpdir),
+                posts_per_account=1,
+                posts_per_query=1,
+                liquidity_monitor=fail_liquidity,
+            )
+            summary = json.loads(Path(result["paths"]["summary_json"]).read_text(encoding="utf-8"))
+            report = Path(result["paths"]["report_markdown"]).read_text(encoding="utf-8")
+
+        self.assertEqual(result["liquidity_monitor"]["status"], "error")
+        self.assertEqual(summary["liquidity_monitor"]["status"], "error")
+        self.assertIn(
+            "Liquidity error: liquidity: injected liquidity monitor failed: fred timeout", report
+        )
         self.assertIn("## Market Tape", report)
 
     def test_news_layer_cli_prints_markdown_report(self) -> None:
@@ -1124,7 +1205,8 @@ class MorningDigestLanesTest(unittest.TestCase):
         self.assertEqual(result["token_usage_update"]["source_status"], "skipped_injected_collector")
         self.assertEqual(result["breadth_monitor"]["status"], "skipped_injected_collector")
         self.assertEqual(result["mstr_nav_monitor"]["source_status"], "skipped_injected_collector")
-        self.assertEqual(summary["schema_version"], 5)
+        self.assertEqual(result["liquidity_monitor"]["status"], "skipped_injected_collector")
+        self.assertEqual(summary["schema_version"], 6)
 
     def test_news_post_fuses_into_story_and_sections_print(self):
         result, summary = self._run(

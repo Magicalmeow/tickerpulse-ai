@@ -36,6 +36,7 @@ from backend.services.news_story_cards import (
 )
 from backend.services.gamma_exposure_monitor import build_gamma_exposure_monitor
 from backend.services.breadth_monitor import build_breadth_monitor
+from backend.services.liquidity_monitor import build_liquidity_monitor
 from backend.services.vol_structure_monitor import build_vol_structure_monitor
 from backend.services.x_session_guard import ensure_x_session
 from backend.services.x_watchlist import XWatchlistCollector, XWatchlistConfig
@@ -74,6 +75,7 @@ def run_news_layer_review(
     token_usage: Callable[[], Mapping[str, object]] | None = None,
     breadth_monitor: Callable[[], Mapping[str, object]] | None = None,
     mstr_nav_monitor: Callable[[], Mapping[str, object]] | None = None,
+    liquidity_monitor: Callable[[], Mapping[str, object]] | None = None,
     news_max_tickers: int = 12,
 ) -> dict[str, object]:
     now = generated_at or datetime.now(timezone.utc)
@@ -105,6 +107,7 @@ def run_news_layer_review(
     news_wire = _build_news_wire(news_collector, x_collector, news_max_tickers=news_max_tickers)
     market_tape = _build_market_tape(tape_snapshot, x_collector, now=now)
     mstr_nav = _build_mstr_nav(mstr_nav_monitor, x_collector, now=now)
+    liquidity = _build_liquidity(liquidity_monitor, x_collector, now=now)
     ai_infra_update = _build_ai_infra(ai_infra, x_collector, now=now)
     token_usage_update = _build_token_usage(token_usage, x_collector, now=now)
     breadth = _build_breadth(breadth_monitor, x_collector)
@@ -114,7 +117,7 @@ def run_news_layer_review(
     top_news_and_tickers = _top_news_and_tickers_payload(accounts, searches, news_wire, generated_at=now.isoformat())
 
     result: dict[str, object] = {
-        "schema_version": 5,
+        "schema_version": 6,
         "generated_at": now.isoformat(),
         "source_status": _combined_status(accounts, searches, news_wire),
         "session_guard": session_guard,
@@ -123,6 +126,7 @@ def run_news_layer_review(
         "news_wire": news_wire,
         "market_tape": market_tape,
         "mstr_nav_monitor": mstr_nav,
+        "liquidity_monitor": liquidity,
         "ai_infra_update": ai_infra_update,
         "token_usage_update": token_usage_update,
         "bernstein_monitor": bernstein_monitor,
@@ -161,6 +165,7 @@ def format_news_layer_report(result: Mapping[str, object]) -> str:
     lines.extend(_vol_structure_lines(_mapping(result.get("vol_structure_monitor"))))
     lines.extend(_gamma_exposure_lines(_mapping(result.get("gamma_exposure_monitor"))))
     lines.extend(_breadth_lines(_mapping(result.get("breadth_monitor"))))
+    lines.extend(_liquidity_lines(_mapping(result.get("liquidity_monitor"))))
     lines.extend(_ai_infra_lines(_mapping(result.get("ai_infra_update"))))
     lines.extend(_token_usage_lines(_mapping(result.get("token_usage_update"))))
     lines.extend(_executive_summary_lines(summary))
@@ -178,6 +183,7 @@ def format_news_layer_report(result: Mapping[str, object]) -> str:
             news_wire=_mapping(result.get("news_wire")),
             market_tape=_mapping(result.get("market_tape")),
             mstr_nav=_mapping(result.get("mstr_nav_monitor")),
+            liquidity=_mapping(result.get("liquidity_monitor")),
             ai_infra=_mapping(result.get("ai_infra_update")),
         )
     )
@@ -201,6 +207,7 @@ def _write_artifacts(
         "news_wire": result.get("news_wire"),
         "market_tape": result.get("market_tape"),
         "mstr_nav_monitor": result.get("mstr_nav_monitor"),
+        "liquidity_monitor": result.get("liquidity_monitor"),
         "ai_infra_update": result.get("ai_infra_update"),
         "token_usage_update": result.get("token_usage_update"),
         "session_guard": result.get("session_guard"),
@@ -422,6 +429,41 @@ def _build_mstr_nav(
         return dict(build_mstr_nav_monitor())
     except Exception as exc:
         return _lane_error_payload("mstr_nav", f"MSTR NAV monitor failed: {exc}")
+
+
+def _build_liquidity(
+    liquidity_monitor: Callable[[], Mapping[str, object]] | None,
+    x_collector: NewsLayerCollectorProtocol | None,
+    *,
+    now: datetime,
+) -> dict[str, object]:
+    if liquidity_monitor is not None:
+        try:
+            return dict(liquidity_monitor())
+        except Exception as exc:  # monitor failure must not kill the news run
+            return _liquidity_error_payload(f"injected liquidity monitor failed: {exc}")
+    if x_collector is not None:
+        return {
+            "status": "skipped_injected_collector",
+            "overall_level": "unknown",
+            "legs": {},
+            "signals": [],
+            "errors": [],
+        }
+    try:
+        return dict(build_liquidity_monitor(now=now))
+    except Exception as exc:  # monitor failure must not kill the news run
+        return _liquidity_error_payload(f"liquidity monitor failed: {exc}")
+
+
+def _liquidity_error_payload(message: str) -> dict[str, object]:
+    return {
+        "status": "error",
+        "overall_level": "unknown",
+        "legs": {},
+        "signals": [],
+        "errors": [{"source": "liquidity", "message": message}],
+    }
 
 
 def _build_ai_infra(
@@ -783,6 +825,55 @@ def _mstr_nav_lines(payload: Mapping[str, object]) -> list[str]:
     return lines
 
 
+def _liquidity_lines(payload: Mapping[str, object]) -> list[str]:
+    lines = ["", "## Liquidity & Plumbing Monitor"]
+    status = str(payload.get("status") or "not run")
+    overall = str(payload.get("overall_level") or "unknown")
+    as_of = str(payload.get("as_of") or "n/a")
+    lines.append(f"- Status: {status}; level: {overall}; as of {as_of}")
+
+    legs = _mapping(payload.get("legs"))
+    plumbing = _mapping(legs.get("plumbing"))
+    if plumbing:
+        lines.append(
+            f"- Plumbing: SOFR-IORB {_fmt_or_na(plumbing.get('sofr_iorb_bps'), '+.1f')}bps "
+            f"(1m {_fmt_or_na(plumbing.get('sofr_iorb_bps_1m'), '+.1f')}, "
+            f"3m {_fmt_or_na(plumbing.get('sofr_iorb_bps_3m'), '+.1f')}); "
+            f"SOFR-EFFR {_fmt_or_na(plumbing.get('sofr_effr_bps'), '+.1f')}bps; "
+            f"SOFR {_fmt_or_na(plumbing.get('sofr'), '.2f')} / IORB {_fmt_or_na(plumbing.get('iorb'), '.2f')}"
+        )
+    conditions = _mapping(legs.get("conditions"))
+    if conditions:
+        lines.append(
+            f"- Conditions: NFCI {_fmt_or_na(conditions.get('nfci'), '+.3f')} "
+            f"(1m {_fmt_or_na(conditions.get('nfci_1m'), '+.3f')}); "
+            f"ANFCI {_fmt_or_na(conditions.get('anfci'), '+.3f')} "
+            f"(1m {_fmt_or_na(conditions.get('anfci_1m'), '+.3f')}) [0=avg; + tighter, - looser]"
+        )
+    quantity = _mapping(legs.get("quantity"))
+    if quantity:
+        lines.append(
+            f"- Quantity: net liq ${_fmt_or_na(quantity.get('net_liq_tn'), '.3f')}T "
+            f"(1m ${_fmt_or_na(quantity.get('net_liq_1m_tn'), '.3f')}T, "
+            f"3m ${_fmt_or_na(quantity.get('net_liq_3m_tn'), '.3f')}T, "
+            f"4w {_fmt_or_na(quantity.get('net_liq_chg_4w_bn'), '+,.0f')}bn); "
+            f"Fed BS ${_fmt_or_na(quantity.get('walcl_tn'), '.3f')}T; "
+            f"reserves ${_fmt_or_na(quantity.get('reserves_tn'), '.3f')}T; "
+            f"RRP ${_fmt_or_na(quantity.get('rrp_bn'), ',.0f')}bn; "
+            f"TGA ${_fmt_or_na(quantity.get('tga_bn'), ',.0f')}bn"
+        )
+
+    signals = payload.get("signals")
+    for signal in signals if isinstance(signals, list) else []:
+        if isinstance(signal, Mapping):
+            lines.append(f"- Signal [{signal.get('level')}] {signal.get('key')}: {signal.get('detail')}")
+    if isinstance(signals, list) and not signals and status == "ok":
+        lines.append("- No liquidity signals: plumbing calm, conditions loose, buffer adequate.")
+    for error in _errors(payload):
+        lines.append(f"- Liquidity error: {error}")
+    return lines
+
+
 def _ai_infra_lines(payload: Mapping[str, object]) -> list[str]:
     staleness = _mapping(payload.get("staleness"))
     title = "## AI Infra (GPU rental)"
@@ -871,6 +962,13 @@ def _token_usage_lines(payload: Mapping[str, object]) -> list[str]:
 def _fmt_num(value: object) -> str:
     try:
         return f"{float(value):.2f}"  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def _fmt_or_na(value: object, spec: str) -> str:
+    try:
+        return format(float(value), spec)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return "n/a"
 
@@ -1168,6 +1266,7 @@ def _source_health_lines(
     news_wire: Mapping[str, object] | None = None,
     market_tape: Mapping[str, object] | None = None,
     mstr_nav: Mapping[str, object] | None = None,
+    liquidity: Mapping[str, object] | None = None,
     ai_infra: Mapping[str, object] | None = None,
 ) -> list[str]:
     account_posts = _posts(accounts)
@@ -1175,6 +1274,7 @@ def _source_health_lines(
     news = news_wire or {}
     tape = market_tape or {}
     mstr = mstr_nav or {}
+    liq = liquidity or {}
     infra = ai_infra or {}
     guard = session_guard or {}
     guard_status = str(guard.get("status") or "not run")
@@ -1191,6 +1291,7 @@ def _source_health_lines(
         f"- News wire: {news.get('source_status', 'skipped')}; tickers {news.get('tickers_checked', 0)}, articles {news.get('articles_collected', 0)}",
         f"- Market tape: {tape.get('source_status', 'skipped')}; rows {len(tape_rows) if isinstance(tape_rows, list) else 0}",
         f"- MSTR NAV: {mstr.get('source_status', 'skipped')}; signal {mstr.get('signal', 'n/a')}",
+        f"- Liquidity: {liq.get('status', 'skipped')}; level {liq.get('overall_level', 'n/a')}",
         f"- AI infra: {infra.get('source_status', 'skipped')}",
         f"- Posts reviewed: {len(account_posts)} followed-account posts, {len(search_posts)} search posts, {len(_posts(news))} wire articles.",
         guard_line,
@@ -1205,6 +1306,8 @@ def _source_health_lines(
         lines.append(f"- Tape error: {error}")
     for error in _errors(mstr):
         lines.append(f"- MSTR NAV error: {error}")
+    for error in _errors(liq):
+        lines.append(f"- Liquidity error: {error}")
     for error in _errors(infra):
         lines.append(f"- AI infra error: {error}")
     return lines
