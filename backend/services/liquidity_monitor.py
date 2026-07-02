@@ -18,6 +18,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+FRED_TIMEOUT_SECONDS = 10
 
 # FRED series ids. Units (verified live 2026-06-29):
 #   WALCL / WTREGEN / WRESBAL -> MILLIONS of USD
@@ -46,6 +47,14 @@ THRESHOLDS: dict[str, float] = {
     "rrp_low_watch_bn": 100.0,
     "rrp_low_alert_bn": 25.0,
 }
+
+QUANTITY_ASOF_MAX_LAG_DAYS: dict[str, int] = {
+    "WALCL": 10,
+    "WTREGEN": 10,
+    "RRPONTSYD": 5,
+}
+
+THRESHOLD_EPSILON_BPS = 1e-9
 
 Observation = tuple[date, float]
 
@@ -109,7 +118,8 @@ def build_liquidity_monitor(
     conditions = _build_conditions(series)
     if conditions is not None:
         legs["conditions"] = conditions
-    quantity = _build_quantity(series)
+    quantity, quantity_errors = _build_quantity(series)
+    errors.extend(quantity_errors)
     if quantity is not None:
         legs["quantity"] = quantity
 
@@ -156,7 +166,9 @@ def _build_plumbing(series: dict[str, list[Observation]]) -> dict[str, object] |
         leg["effr"] = round(effr[1], 4)
 
     if sofr is not None and iorb is not None:
-        leg["sofr_iorb_bps"] = _spread_bps(series, "SOFR", "IORB", sofr[0])
+        raw_bps = _spread_bps_raw(series, "SOFR", "IORB", sofr[0])
+        leg["sofr_iorb_bps_raw"] = raw_bps
+        leg["sofr_iorb_bps"] = _round_or_none(raw_bps, 1)
         leg["sofr_iorb_bps_1m"] = _spread_bps(series, "SOFR", "IORB", sofr[0] - timedelta(days=30))
         leg["sofr_iorb_bps_3m"] = _spread_bps(series, "SOFR", "IORB", sofr[0] - timedelta(days=90))
     if sofr is not None and effr is not None:
@@ -182,15 +194,16 @@ def _build_conditions(series: dict[str, list[Observation]]) -> dict[str, object]
     return leg
 
 
-def _build_quantity(series: dict[str, list[Observation]]) -> dict[str, object] | None:
+def _build_quantity(series: dict[str, list[Observation]]) -> tuple[dict[str, object] | None, list[dict[str, str]]]:
     walcl = _latest(series.get("WALCL"))
     tga = _latest(series.get("WTREGEN"))
     rrp = _latest(series.get("RRPONTSYD"))
     reserves = _latest(series.get("WRESBAL"))
     if walcl is None and tga is None and rrp is None and reserves is None:
-        return None
+        return None, []
 
     leg: dict[str, object] = {}
+    errors: list[dict[str, str]] = []
     if walcl is not None:
         leg["walcl_tn"] = round(walcl[1] / 1_000_000.0, 3)
         leg["as_of"] = walcl[0].isoformat()
@@ -203,31 +216,75 @@ def _build_quantity(series: dict[str, list[Observation]]) -> dict[str, object] |
 
     anchor = walcl[0] if walcl is not None else None
     if anchor is not None:
-        latest_mm = _net_liq_at(series, anchor)
+        latest_mm, latest_issues = _net_liq_at(series, anchor)
+        errors.extend(_quantity_errors(anchor, latest_issues))
         if latest_mm is not None:
             leg["net_liq_tn"] = round(latest_mm / 1_000_000.0, 3)
+            prior_1m, issues_1m = _net_liq_at(series, anchor - timedelta(days=30))
+            errors.extend(_quantity_errors(anchor - timedelta(days=30), issues_1m))
             leg["net_liq_1m_tn"] = _scaled_or_none(
-                _net_liq_at(series, anchor - timedelta(days=30)), 1_000_000.0, 3
+                prior_1m, 1_000_000.0, 3
             )
+            prior_3m, issues_3m = _net_liq_at(series, anchor - timedelta(days=90))
+            errors.extend(_quantity_errors(anchor - timedelta(days=90), issues_3m))
             leg["net_liq_3m_tn"] = _scaled_or_none(
-                _net_liq_at(series, anchor - timedelta(days=90)), 1_000_000.0, 3
+                prior_3m, 1_000_000.0, 3
             )
-            prior_4w = _net_liq_at(series, anchor - timedelta(days=28))
+            prior_4w, issues_4w = _net_liq_at(series, anchor - timedelta(days=28))
+            errors.extend(_quantity_errors(anchor - timedelta(days=28), issues_4w))
             if prior_4w is not None:
                 leg["net_liq_chg_4w_bn"] = round((latest_mm - prior_4w) / 1000.0, 1)
-    return leg
+    return leg, errors
 
 
-def _net_liq_at(series: dict[str, list[Observation]], when: date) -> float | None:
-    walcl = _asof(series.get("WALCL"), when)
-    tga = _asof(series.get("WTREGEN"), when)
-    rrp = _asof(series.get("RRPONTSYD"), when)
-    if walcl is None or tga is None or rrp is None:
-        return None
-    return net_liquidity_mm(walcl_mm=walcl, tga_mm=tga, rrp_bn=rrp)
+def _net_liq_at(series: dict[str, list[Observation]], when: date) -> tuple[float | None, list[str]]:
+    walcl, walcl_issue = _fresh_asof_value(series, "WALCL", when)
+    tga, tga_issue = _fresh_asof_value(series, "WTREGEN", when)
+    rrp, rrp_issue = _fresh_asof_value(series, "RRPONTSYD", when)
+    issues = [issue for issue in (walcl_issue, tga_issue, rrp_issue) if issue is not None]
+    if issues or walcl is None or tga is None or rrp is None:
+        return None, issues
+    return net_liquidity_mm(walcl_mm=walcl, tga_mm=tga, rrp_bn=rrp), []
+
+
+def _fresh_asof_value(
+    series: dict[str, list[Observation]],
+    series_id: str,
+    when: date,
+) -> tuple[float | None, str | None]:
+    observed = _asof_observation(series.get(series_id), when)
+    if observed is None:
+        return None, f"{series_id} has no observation on or before {when.isoformat()}"
+    max_lag = QUANTITY_ASOF_MAX_LAG_DAYS[series_id]
+    lag_days = (when - observed[0]).days
+    if lag_days > max_lag:
+        return (
+            None,
+            f"{series_id} latest <= {when.isoformat()} is {observed[0].isoformat()} "
+            f"({lag_days}d old; max {max_lag}d)",
+        )
+    return observed[1], None
+
+
+def _quantity_errors(when: date, issues: list[str]) -> list[dict[str, str]]:
+    if not issues:
+        return []
+    return [{
+        "source": "quantity",
+        "message": f"net liquidity unavailable at {when.isoformat()}: {'; '.join(issues)}",
+    }]
 
 
 def _spread_bps(
+    series: dict[str, list[Observation]],
+    left: str,
+    right: str,
+    when: date,
+) -> float | None:
+    return _round_or_none(_spread_bps_raw(series, left, right, when), 1)
+
+
+def _spread_bps_raw(
     series: dict[str, list[Observation]],
     left: str,
     right: str,
@@ -237,7 +294,7 @@ def _spread_bps(
     right_value = _asof(series.get(right), when)
     if left_value is None or right_value is None:
         return None
-    return round((left_value - right_value) * 100.0, 1)
+    return (left_value - right_value) * 100.0
 
 
 def _classify_signals(legs: dict[str, object]) -> list[dict[str, str]]:
@@ -246,14 +303,16 @@ def _classify_signals(legs: dict[str, object]) -> list[dict[str, str]]:
     conditions = legs.get("conditions") if isinstance(legs.get("conditions"), dict) else {}
     quantity = legs.get("quantity") if isinstance(legs.get("quantity"), dict) else {}
 
-    bps = plumbing.get("sofr_iorb_bps")  # type: ignore[union-attr]
+    bps = plumbing.get("sofr_iorb_bps_raw")  # type: ignore[union-attr]
+    display_bps = plumbing.get("sofr_iorb_bps")  # type: ignore[union-attr]
     if isinstance(bps, (int, float)):
-        if bps >= THRESHOLDS["plumbing_alert_bps"]:
+        rendered_bps = display_bps if isinstance(display_bps, (int, float)) else bps
+        if _bps_gte(bps, THRESHOLDS["plumbing_alert_bps"]):
             signals.append(_signal("alert", "plumbing_pressure",
-                f"SOFR is {bps:+.1f}bps vs IORB - repo funding bid up, reserves scarce."))
-        elif bps >= THRESHOLDS["plumbing_watch_bps"]:
+                f"SOFR is {rendered_bps:+.1f}bps vs IORB - repo funding bid up, reserves scarce."))
+        elif _bps_gte(bps, THRESHOLDS["plumbing_watch_bps"]):
             signals.append(_signal("watch", "plumbing_pressure",
-                f"SOFR {bps:+.1f}bps vs IORB (at/above floor) - reserves tightening from abundant."))
+                f"SOFR {rendered_bps:+.1f}bps vs IORB (at/above floor) - reserves tightening from abundant."))
 
     anfci = conditions.get("anfci")  # type: ignore[union-attr]
     if isinstance(anfci, (int, float)):
@@ -297,17 +356,26 @@ def _signal(level: str, key: str, detail: str) -> dict[str, str]:
     return {"level": level, "key": key, "detail": detail}
 
 
+def _bps_gte(value: float, threshold: float) -> bool:
+    return value > threshold or abs(value - threshold) <= THRESHOLD_EPSILON_BPS
+
+
 def _latest(rows: list[Observation] | None) -> Observation | None:
     return rows[-1] if rows else None
 
 
 def _asof(rows: list[Observation] | None, when: date) -> float | None:
+    observed = _asof_observation(rows, when)
+    return observed[1] if observed is not None else None
+
+
+def _asof_observation(rows: list[Observation] | None, when: date) -> Observation | None:
     if not rows:
         return None
-    chosen: float | None = None
+    chosen: Observation | None = None
     for observed, value in rows:  # ascending
         if observed <= when:
-            chosen = value
+            chosen = (observed, value)
         else:
             break
     return chosen
@@ -327,5 +395,5 @@ def _fetch_fred(series_id: str, *, now: datetime) -> str:
     # FRED's fredgraph.csv endpoint hangs on non-browser User-Agents; a browser
     # UA returns immediately (verified 2026-06-29).
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(request, timeout=FRED_TIMEOUT_SECONDS) as response:
         return response.read().decode("utf-8")
