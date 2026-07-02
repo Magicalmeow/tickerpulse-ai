@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -92,6 +93,14 @@ class _RecordingRunner:
 
 
 class XSessionGuardTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # The machine may pin TICKERPULSE_X_AUTO_RELOGIN=0 as the guard
+        # kill-switch; tests set the var explicitly, so drop the ambient value.
+        env_patcher = patch.dict("os.environ")
+        env_patcher.start()
+        os.environ.pop("TICKERPULSE_X_AUTO_RELOGIN", None)
+        self.addCleanup(env_patcher.stop)
+
     def _guard(self, tmpdir: str, **kwargs):
         from backend.services.x_session_guard import ensure_x_session
 
